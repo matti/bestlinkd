@@ -287,7 +287,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("[bestlinkd] nmcli discovery error: {e}");
-                sleep_or_wake(&shared, probe_interval);
+                let sig = current_route_signature();
+                sleep_or_wake(&shared, probe_interval, &sig);
                 continue;
             }
         };
@@ -472,7 +473,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         };
 
-        sleep_or_wake(&shared, sleep_dur);
+        let route_sig = current_route_signature();
+        sleep_or_wake(&shared, sleep_dur, &route_sig);
     }
 
     eprintln!("[bestlinkd] shutting down");
@@ -511,7 +513,23 @@ fn execute_wwan_action(action: WwanAction, wwan_conn_name: Option<&str>, dry_run
     }
 }
 
-fn sleep_or_wake(shared: &Arc<(Mutex<SharedState>, Condvar)>, dur: Duration) {
+/// Compact sorted list of interfaces that currently have an IPv4 default route in `/proc/net/route`.
+/// Reading `/proc/net/route` takes microseconds (no subprocesses), letting the daemon wake up
+/// within ~500 ms whenever Wi-Fi or WWAN appears or disappears.
+fn current_route_signature() -> Vec<String> {
+    let Ok(map) = nm::read_default_route_metrics() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = map.into_keys().collect();
+    keys.sort();
+    keys
+}
+
+fn sleep_or_wake(
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    dur: Duration,
+    initial_routes: &[String],
+) {
     let (lock, cvar) = &**shared;
     let guard = lock.lock().unwrap();
     let start_seq = guard.wake_seq;
@@ -522,9 +540,12 @@ fn sleep_or_wake(shared: &Arc<(Mutex<SharedState>, Condvar)>, dur: Duration) {
         if now >= deadline {
             break;
         }
-        let step = (deadline - now).min(Duration::from_millis(250));
+        let step = (deadline - now).min(Duration::from_millis(400));
         let (ng, _) = cvar.wait_timeout(g, step).unwrap();
         g = ng;
+        if current_route_signature().as_slice() != initial_routes {
+            break;
+        }
     }
 }
 

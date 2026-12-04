@@ -8,7 +8,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-const POLL_INTERVAL_SEC = 3;
+const POLL_INTERVAL_SEC = 1;
 
 function getSocketPath() {
     const runtimeDir = GLib.get_user_runtime_dir();

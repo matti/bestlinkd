@@ -369,6 +369,10 @@ pub struct StateMachine {
     pub last_wifi: Option<ProbeResult>,
     pub last_wwan: Option<ProbeResult>,
 
+    /// True if we entered WWAN due to Wi-Fi quality failover (enables 30s hold + 4-round recovery).
+    /// False if we entered WWAN only because Wi-Fi was disconnected (fresh Wi-Fi reconnect recovers fast).
+    pub wwan_from_failover: bool,
+
     // Cellular self-healing ladder state.
     pub cellular_tier: CellularTier,
     pub wwan_heal_streak: u32,
@@ -393,6 +397,7 @@ impl StateMachine {
             last_reason: "starting".to_string(),
             last_wifi: None,
             last_wwan: None,
+            wwan_from_failover: false,
             cellular_tier: CellularTier::Auto5g,
             wwan_heal_streak: 0,
             wwan_heal_count: 0,
@@ -513,6 +518,9 @@ impl StateMachine {
             }
             (false, true) => {
                 let switched = self.transition_to(Link::Wwan, input.now_ms, "only wwan available");
+                if switched {
+                    self.wwan_from_failover = false;
+                }
                 self.wifi_bad_streak = 0;
                 self.wifi_good_streak = 0;
                 let wwan_action = self.evaluate_wwan_healing(input.now_ms, input.wwan.as_ref(), false);
@@ -662,6 +670,7 @@ impl StateMachine {
                 summarize_probe(wwan)
             );
             let switched = self.transition_to(Link::Wwan, input.now_ms, &reason);
+            self.wwan_from_failover = true;
             self.reset_streaks();
             return Decision {
                 target_link: Some(Link::Wwan),
@@ -742,16 +751,22 @@ impl StateMachine {
         }
 
         let held_ms = input.now_ms.saturating_sub(self.last_switch_ms);
-        let hold_elapsed = held_ms >= self.cfg.min_wwan_hold_ms;
+        let (required_hold_ms, required_clean) = if self.wwan_from_failover {
+            (self.cfg.min_wwan_hold_ms, self.cfg.recover_consecutive.max(1))
+        } else {
+            // Wi-Fi was simply disconnected and freshly reconnected: 1 clean check is enough!
+            (0, 1)
+        };
+        let hold_elapsed = held_ms >= required_hold_ms;
 
-        if wifi_worthy && hold_elapsed && self.wifi_good_streak >= self.cfg.recover_consecutive.max(1)
-        {
+        if wifi_worthy && hold_elapsed && self.wifi_good_streak >= required_clean {
             let reason = format!(
                 "recovered to wifi (wifi: {}, wwan: {})",
                 summarize_probe(wifi),
                 summarize_probe(wwan)
             );
             let switched = self.transition_to(Link::Wifi, input.now_ms, &reason);
+            self.wwan_from_failover = false;
             self.reset_streaks();
             return Decision {
                 target_link: Some(Link::Wifi),
@@ -1418,6 +1433,30 @@ mod tests {
         });
         assert_eq!(d2.wwan_action, WwanAction::SetTier(CellularTier::Auto5g));
         assert_eq!(sm.cellular_tier, CellularTier::Auto5g);
+    }
+
+    #[test]
+    fn freshly_reconnected_wifi_recovers_immediately_without_30s_hold() {
+        let mut sm = StateMachine::new(Config::default());
+        // Wi-Fi turned off -> only WWAN available.
+        let d1 = sm.step(TickInput {
+            now_ms: 1_000,
+            avail: wwan_only(),
+            wifi: None,
+            wwan: Some(good_wwan(15.0)),
+        });
+        assert_eq!(d1.target_link, Some(Link::Wwan));
+        assert!(!sm.wwan_from_failover);
+
+        // 5 seconds later Wi-Fi comes back healthy -> must switch back immediately on 1st clean probe!
+        let d2 = sm.step(TickInput {
+            now_ms: 6_000,
+            avail: both_up(),
+            wifi: Some(good_wifi(14.0)),
+            wwan: Some(good_wwan(15.0)),
+        });
+        assert_eq!(d2.target_link, Some(Link::Wifi));
+        assert!(d2.switched);
     }
 
     #[test]
