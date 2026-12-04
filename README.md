@@ -33,7 +33,7 @@ bestlinkd probe                 # One-shot concurrent probe of Wi-Fi and WWAN
 bestlinkd status                # Show live daemon status
 bestlinkd status --json         # Machine-readable JSON status
 bestlinkd mode auto|wifi|wwan   # Override link selection at runtime
-bestlinkd run [--interval 5] [--dry-run]
+bestlinkd run [--interval 3] [--dry-run]
 ```
 
 ## Build and install (Podman)

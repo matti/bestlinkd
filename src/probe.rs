@@ -41,9 +41,9 @@ impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
             icmp_count: 4,
-            icmp_timeout: Duration::from_millis(1000),
-            icmp_spacing: Duration::from_millis(120),
-            http_timeout: Duration::from_millis(1800),
+            icmp_timeout: Duration::from_millis(600),
+            icmp_spacing: Duration::from_millis(100),
+            http_timeout: Duration::from_millis(1200),
             check_http: true,
         }
     }

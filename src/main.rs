@@ -187,7 +187,7 @@ fn cmd_mode(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
-    let mut interval_sec: u64 = 5;
+    let mut interval_sec: u64 = 3;
     let mut dry_run = false;
 
     let mut i = 0;
@@ -409,7 +409,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         }
 
-        sleep_or_wake(&shared, probe_interval);
+        let sleep_dur = {
+            let guard = shared.0.lock().unwrap();
+            if guard.sm.active == Some(Link::Wifi) && guard.sm.wifi_bad_streak > 0 {
+                Duration::from_secs(2).min(probe_interval)
+            } else {
+                probe_interval
+            }
+        };
+
+        sleep_or_wake(&shared, sleep_dur);
     }
 
     eprintln!("[bestlinkd] shutting down");
