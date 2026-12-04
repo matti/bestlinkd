@@ -97,7 +97,7 @@ class BestlinkIndicator extends PanelMenu.Button {
         });
 
         this._label = new St.Label({
-            text: 'bestlinkd',
+            text: '',
             y_align: Clutter.ActorAlign.CENTER,
             style_class: 'bestlinkd-label',
         });
@@ -190,44 +190,62 @@ class BestlinkIndicator extends PanelMenu.Button {
 
     _renderOffline() {
         this._icon.icon_name = 'network-offline-symbolic';
-        this._label.text = 'bestlinkd';
+        this._label.text = '';
+        this._label.visible = false;
         this._label.remove_style_class_name('bestlinkd-label-wwan');
+        this._label.remove_style_class_name('bestlinkd-label-4g');
         this._label.add_style_class_name('bestlinkd-label-offline');
 
         this._headerItem.label.text = 'bestlinkd daemon not running';
         this._reasonItem.label.text = 'Start with: systemctl --user start bestlinkd';
         this._wifiItem.label.text = 'Wi-Fi: --';
-        this._wwanItem.label.text = '5G: --';
+        this._wwanItem.label.text = 'WWAN: --';
         for (const item of Object.values(this._modeItems))
             item.setOrnament(PopupMenu.Ornament.NONE);
     }
 
     _renderStatus(st) {
         this._label.remove_style_class_name('bestlinkd-label-offline');
+        this._label.remove_style_class_name('bestlinkd-label-wwan');
+        this._label.remove_style_class_name('bestlinkd-label-4g');
 
         const pinned = st.mode && st.mode !== 'auto' ? '*' : '';
 
         if (st.active === 'wifi') {
             this._icon.icon_name = 'network-wireless-symbolic';
-            this._label.remove_style_class_name('bestlinkd-label-wwan');
             const rtt = st.wifi?.probe?.median_rtt_ms;
-            this._label.text = rtt !== null && rtt !== undefined
-                ? `Wi-Fi${pinned} ${Math.round(rtt)}ms`
-                : `Wi-Fi${pinned}`;
+            if (rtt !== null && rtt !== undefined) {
+                this._label.text = `${Math.round(rtt)}ms${pinned}`;
+                this._label.visible = true;
+            } else if (pinned) {
+                this._label.text = pinned;
+                this._label.visible = true;
+            } else {
+                this._label.text = '';
+                this._label.visible = false;
+            }
         } else if (st.active === 'wwan') {
             this._icon.icon_name = 'network-cellular-signal-excellent-symbolic';
-            this._label.add_style_class_name('bestlinkd-label-wwan');
             const rtt = st.wwan?.probe?.median_rtt_ms;
             const tech = st.wwan?.tech || '';
-            const radioLabel = tech.includes('5gnr') ? '5G' : (tech.includes('lte') ? '4G' : '5G');
-            this._label.text = rtt !== null && rtt !== undefined
-                ? `${radioLabel}${pinned} ${Math.round(rtt)}ms`
-                : `${radioLabel}${pinned}`;
+            const is4g = tech.includes('lte') && !tech.includes('5gnr');
+            const prefix = is4g ? '4G ' : '';
+            this._label.add_style_class_name(is4g ? 'bestlinkd-label-4g' : 'bestlinkd-label-wwan');
+            if (rtt !== null && rtt !== undefined) {
+                this._label.text = `${prefix}${Math.round(rtt)}ms${pinned}`;
+                this._label.visible = true;
+            } else if (prefix || pinned) {
+                this._label.text = `${prefix.trim()}${pinned}`;
+                this._label.visible = true;
+            } else {
+                this._label.text = '';
+                this._label.visible = false;
+            }
         } else {
             this._icon.icon_name = 'network-offline-symbolic';
-            this._label.remove_style_class_name('bestlinkd-label-wwan');
             this._label.add_style_class_name('bestlinkd-label-offline');
-            this._label.text = 'Offline';
+            this._label.text = '';
+            this._label.visible = false;
         }
 
         const activeName = st.active === 'wwan' ? '5G / WWAN' : (st.active === 'wifi' ? 'Wi-Fi' : 'None');

@@ -4,15 +4,20 @@
 
 .bestlinkd-icon {
     icon-size: 16px;
-    padding: 0 2px 0 0;
+    padding: 0 1px 0 0;
 }
 
 .bestlinkd-label {
     font-feature-settings: "tnum";
+    font-size: 0.92em;
 }
 
 .bestlinkd-label-wwan {
     color: #8ff0a4;
+}
+
+.bestlinkd-label-4g {
+    color: #f9f06b;
 }
 
 .bestlinkd-label-offline {
