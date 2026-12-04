@@ -1,0 +1,11 @@
+[package]
+name = "bestlinkd"
+version = "0.1.0"
+edition = "2024"
+description = "Quality-aware Wi-Fi and 5G/WWAN uplink steering daemon for Linux"
+repository = "https://github.com/matti/bestlinkd"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"

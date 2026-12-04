@@ -1,0 +1,30 @@
+.bestlinkd-box {
+    spacing: 2px;
+}
+
+.bestlinkd-icon {
+    icon-size: 16px;
+    padding: 0 2px 0 0;
+}
+
+.bestlinkd-label {
+    font-feature-settings: "tnum";
+}
+
+.bestlinkd-label-wwan {
+    color: #8ff0a4;
+}
+
+.bestlinkd-label-offline {
+    color: rgba(255, 255, 255, 0.55);
+}
+
+.bestlinkd-header {
+    font-weight: bold;
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.bestlinkd-detail {
+    font-size: 0.9em;
+    color: rgba(255, 255, 255, 0.75);
+}

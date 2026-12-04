@@ -1,0 +1,15 @@
+{
+  "uuid": "bestlinkd@matti.github.io",
+  "name": "bestlinkd",
+  "description": "Top bar indicator and mode switcher for the bestlinkd Wi-Fi / 5G uplink steering daemon.",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "url": "https://github.com/matti/bestlinkd",
+  "version-name": "0.1.0"
+}
