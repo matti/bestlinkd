@@ -1,7 +1,6 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import GObject from 'gi://GObject';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -79,10 +78,10 @@ function formatProbeSummary(probe) {
     return parts.join(', ');
 }
 
-const BestlinkIndicator = GObject.registerClass(
-class BestlinkIndicator extends PanelMenu.Button {
-    _init() {
-        super._init(0.0, 'bestlinkd', false);
+class BestlinkIndicator {
+    constructor() {
+        this.button = new PanelMenu.Button(0.0, 'bestlinkd', false);
+        this.menu = this.button.menu;
 
         this._cancellable = new Gio.Cancellable();
         this._timerId = null;
@@ -104,7 +103,7 @@ class BestlinkIndicator extends PanelMenu.Button {
 
         box.add_child(this._icon);
         box.add_child(this._label);
-        this.add_child(box);
+        this.button.add_child(box);
 
         // Status section (non-reactive info rows)
         this._headerItem = new PopupMenu.PopupMenuItem('bestlinkd: connecting...', {
@@ -283,14 +282,17 @@ class BestlinkIndicator extends PanelMenu.Button {
             this._cancellable.cancel();
             this._cancellable = null;
         }
-        super.destroy();
+        if (this.button) {
+            this.button.destroy();
+            this.button = null;
+        }
     }
-});
+}
 
 export default class BestlinkdExtension extends Extension {
     enable() {
         this._indicator = new BestlinkIndicator();
-        Main.panel.addToStatusArea(this.uuid, this._indicator, 1, 'right');
+        Main.panel.addToStatusArea(this.uuid, this._indicator.button, 1, 'right');
     }
 
     disable() {
