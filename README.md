@@ -14,7 +14,8 @@ When both Wi-Fi and 5G/LTE WWAN are connected at the same time on a Linux laptop
 - **5G RRC_IDLE aware:** Sends a 4-packet ICMP burst across `1.1.1.1` and `9.9.9.9` and uses median RTT + outlier-resistant MAD jitter so the ~300 ms cellular radio wakeup on packet #1 does not distort 5G latency.
 - **Hysteresis and dampening:** Fast failover on Wi-Fi degradation (or immediate failover on 100% loss / captive portal), conservative recovery back to Wi-Fi (4 consecutive clean rounds, minimum 30 s WWAN hold timer, and head-to-head check so you do not drop from 14 ms 5G SA back onto a sluggish 150 ms hotel Wi-Fi). Emergency failback ignores the hold timer if WWAN itself degrades.
 - **Zero disconnects, zero disk writes:** Updates only the Wi-Fi device's runtime metrics (`nmcli device modify <wifi> ipv4.route-metric ... ipv6.route-metric ... ipv4.dns-priority ... ipv6.dns-priority ...`) relative to WWAN's live metric from `/proc/net/route`. Wi-Fi association, DHCP lease, and LAN access stay intact, and the WWAN static MBIM bearer is never disturbed.
-- **Zero idle overhead:** Sends zero probes when only one interface is connected.
+- **Tireless cellular self-healing ladder:** If Wi-Fi is absent or also degraded and 5G SA suffers persistent packet loss (`>= 15%`), high latency (`>= 300 ms`), or stalls, `bestlinkd` automatically escalates through `5g-auto` (`3g|4g|5g` pref `5g`) -> `4g-pref` (`4g|5g` pref `4g` for LTE anchor / NSA) -> `4g-only` (`4g` LTE) -> bearer reconnect (`nmcli connection down/up`), cycling back with backoff if needed. When back on healthy Wi-Fi, it silently restores the modem to `5g-auto` in the background with zero interruption (or retries 5G after 15 minutes of stable 4G when cellular-only).
+- **Zero idle overhead on Wi-Fi-only:** Sends zero probes when only Wi-Fi is connected; gently monitors WWAN every 8 s when cellular-only so it still self-heals on the road.
 - **Roaming aware:** Checks `mmcli` registration status (`home` vs. `roaming`) and prefers Wi-Fi more strongly when roaming.
 - **Unprivileged:** Runs as a `systemd --user` service using only Rust `std` + `libc = "0.2"`.
 - **GNOME Shell top bar extension:** Optional `bestlinkd@matti.github.io` extension (GNOME Shell 46-51) communicating asynchronously over the Unix control socket with live latency display and `Auto / Prefer Wi-Fi / Prefer 5G` menu.
@@ -33,6 +34,7 @@ bestlinkd probe                 # One-shot concurrent probe of Wi-Fi and WWAN
 bestlinkd status                # Show live daemon status
 bestlinkd status --json         # Machine-readable JSON status
 bestlinkd mode auto|wifi|wwan   # Override link selection at runtime
+bestlinkd cellular 5g|4g-pref|4g # Manually set cellular radio tier
 bestlinkd run [--interval 3] [--dry-run]
 ```
 

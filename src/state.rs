@@ -29,7 +29,7 @@ pub enum Mode {
     Auto,
     /// Always prefer Wi-Fi when connected.
     PreferWifi,
-    /// Always prefer WWAN (5G) when connected.
+    /// Always prefer WWAN (cellular) when connected.
     PreferWwan,
 }
 
@@ -50,6 +50,47 @@ impl Mode {
             _ => None,
         }
     }
+}
+
+/// Cellular radio profile ladder used for tireless WWAN self-healing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellularTier {
+    /// Default: allowed `3g|4g|5g`, preferred `5g` (5G SA / NSA / 4G).
+    Auto5g,
+    /// Step 1 fallback: allowed `4g|5g`, preferred `4g` (prefers 4G LTE anchor / 5G NSA).
+    Prefer4g,
+    /// Step 2 fallback: allowed `4g`, preferred `none` (pure 4G LTE, bypasses broken 5G SA).
+    Only4g,
+}
+
+impl CellularTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CellularTier::Auto5g => "5g-auto",
+            CellularTier::Prefer4g => "4g-pref",
+            CellularTier::Only4g => "4g-only",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "5g" | "5g-auto" | "auto" | "sa" => Some(CellularTier::Auto5g),
+            "4g-pref" | "nsa" | "prefer4g" => Some(CellularTier::Prefer4g),
+            "4g" | "4g-only" | "lte" | "only4g" => Some(CellularTier::Only4g),
+            _ => None,
+        }
+    }
+}
+
+/// Action the daemon should execute on the cellular modem for self-healing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WwanAction {
+    /// No modem action needed.
+    None,
+    /// Switch cellular radio modes via `mmcli --set-allowed-modes`.
+    SetTier(CellularTier),
+    /// Bounce the active WWAN NetworkManager connection (`down` + `up`) to clear a wedged bearer.
+    ReconnectBearer,
 }
 
 /// Result of a Layer-7 HTTP 204 reachability check (detects captive portals).
@@ -114,6 +155,22 @@ impl ProbeResult {
         }
         if let Some(jitter) = self.jitter_ms {
             if jitter >= cfg.fail_jitter_ms {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns true if WWAN is bad enough to justify a disruptive cellular RAT switch / reconnect.
+    pub fn warrants_wwan_heal(&self, cfg: &Config) -> bool {
+        if self.is_hard_down() {
+            return true;
+        }
+        if self.loss_pct >= cfg.wwan_heal_loss_pct {
+            return true;
+        }
+        if let Some(rtt) = self.median_rtt_ms {
+            if rtt >= cfg.wwan_heal_rtt_ms {
                 return true;
             }
         }
@@ -193,8 +250,7 @@ pub struct Config {
     /// unless WWAN itself becomes degraded while Wi-Fi is healthy.
     pub min_wwan_hold_ms: u64,
 
-    /// Wi-Fi is allowed to be up to this many ms slower than WWAN and still be preferred
-    /// (since Wi-Fi is preferred when quality is comparable).
+    /// Wi-Fi is allowed to be up to this many ms slower than WWAN and still be preferred.
     pub wifi_rtt_margin_ms: f64,
 
     /// When considering failover from Wi-Fi to WWAN, WWAN's penalty score must be better
@@ -203,6 +259,21 @@ pub struct Config {
 
     /// Whether cellular is currently roaming (prefers Wi-Fi more strongly when true).
     pub wwan_roaming: bool,
+
+    /// WWAN packet loss % that triggers cellular RAT fallback ladder when Wi-Fi cannot save us.
+    pub wwan_heal_loss_pct: f64,
+    /// WWAN median RTT (ms) that triggers cellular RAT fallback ladder when Wi-Fi cannot save us.
+    pub wwan_heal_rtt_ms: f64,
+    /// Consecutive bad WWAN rounds before escalating to the next cellular tier.
+    pub wwan_heal_consecutive: u32,
+    /// Cooldown (ms) after a cellular mode switch / bearer reconnect to let the modem settle.
+    pub wwan_settle_ms: u64,
+    /// Longer backoff (ms) after a full ladder cycle before retrying 5G again.
+    pub wwan_cycle_backoff_ms: u64,
+    /// Time (ms) spent stably on 4G fallback while cellular-only before retrying 5G.
+    pub wwan_restore_5g_ms: u64,
+    /// Time (ms) after dropping off 5G before silently restoring 5G in the background on healthy Wi-Fi.
+    pub wwan_bg_restore_delay_ms: u64,
 }
 
 impl Default for Config {
@@ -223,6 +294,14 @@ impl Default for Config {
             wifi_rtt_margin_ms: 25.0,
             switch_to_wwan_min_improvement: 30.0,
             wwan_roaming: false,
+
+            wwan_heal_loss_pct: 15.0,
+            wwan_heal_rtt_ms: 300.0,
+            wwan_heal_consecutive: 3,
+            wwan_settle_ms: 20_000,
+            wwan_cycle_backoff_ms: 60_000,
+            wwan_restore_5g_ms: 900_000,
+            wwan_bg_restore_delay_ms: 60_000,
         }
     }
 }
@@ -250,11 +329,13 @@ pub struct TickInput {
 /// What the daemon loop should probe on the next cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbePlan {
-    /// Only one (or zero) interface is up: do not send any probes.
+    /// No probing needed (neither up, only Wi-Fi up, or manual PreferWifi).
     Idle,
-    /// On healthy Wi-Fi: probe Wi-Fi only so the 5G radio can stay in RRC_IDLE.
+    /// On healthy Wi-Fi with WWAN standby: probe Wi-Fi only so 5G stays in RRC_IDLE.
     WifiOnly,
-    /// Wi-Fi looked shaky or we are currently on WWAN: probe both head-to-head.
+    /// Only WWAN is up (or manual PreferWwan): monitor WWAN for cellular self-healing.
+    WwanOnly,
+    /// Wi-Fi looked shaky or we are currently on WWAN while Wi-Fi is connected: probe both.
     Both,
 }
 
@@ -262,17 +343,18 @@ pub enum ProbePlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     /// Which link should currently have the lower route metric / higher DNS priority.
-    /// None if neither link is up.
     pub target_link: Option<Link>,
-    /// True if `target_link` changed during this tick (caller should apply metrics).
+    /// True if `target_link` changed during this tick (caller should apply Wi-Fi metrics).
     pub switched: bool,
+    /// Optional cellular self-healing action to execute on the modem.
+    pub wwan_action: WwanAction,
     /// Human-readable reason for the current state or last transition.
     pub reason: String,
     /// What to probe on the next tick.
     pub next_probe: ProbePlan,
 }
 
-/// Pure, hardware-free steering state machine.
+/// Pure, hardware-free steering + WWAN self-healing state machine.
 #[derive(Debug, Clone)]
 pub struct StateMachine {
     pub cfg: Config,
@@ -286,6 +368,15 @@ pub struct StateMachine {
     pub last_reason: String,
     pub last_wifi: Option<ProbeResult>,
     pub last_wwan: Option<ProbeResult>,
+
+    // Cellular self-healing ladder state.
+    pub cellular_tier: CellularTier,
+    pub wwan_heal_streak: u32,
+    pub wwan_heal_count: u64,
+    pub last_wwan_action_ms: u64,
+    pub wwan_tier_entered_ms: u64,
+    pub reconnected_at_only4g: bool,
+    pub has_taken_wwan_action: bool,
 }
 
 impl StateMachine {
@@ -302,6 +393,13 @@ impl StateMachine {
             last_reason: "starting".to_string(),
             last_wifi: None,
             last_wwan: None,
+            cellular_tier: CellularTier::Auto5g,
+            wwan_heal_streak: 0,
+            wwan_heal_count: 0,
+            last_wwan_action_ms: 0,
+            wwan_tier_entered_ms: 0,
+            reconnected_at_only4g: false,
+            has_taken_wwan_action: false,
         }
     }
 
@@ -311,6 +409,17 @@ impl StateMachine {
         self.wifi_bad_streak = 0;
         self.wifi_good_streak = 0;
         self.wwan_bad_streak = 0;
+        self.wwan_heal_streak = 0;
+    }
+
+    /// Record a manual cellular tier change (e.g. `bestlinkd cellular 5g|4g-pref|4g`).
+    pub fn set_cellular_tier(&mut self, tier: CellularTier, now_ms: u64) {
+        self.cellular_tier = tier;
+        self.wwan_tier_entered_ms = now_ms;
+        self.last_wwan_action_ms = now_ms;
+        self.has_taken_wwan_action = true;
+        self.wwan_heal_streak = 0;
+        self.reconnected_at_only4g = false;
     }
 
     /// Compute desired Wi-Fi route metric and DNS priority relative to live WWAN metric.
@@ -318,7 +427,6 @@ impl StateMachine {
     pub fn compute_wifi_steering(target: Link, wwan_metric: u32) -> (u32, i32) {
         match target {
             Link::Wifi => {
-                // Keep Wi-Fi clearly below WWAN (typically 500 when WWAN is 700).
                 let metric = if wwan_metric > 600 {
                     500
                 } else {
@@ -327,7 +435,6 @@ impl StateMachine {
                 (metric, 50)
             }
             Link::Wwan => {
-                // Push Wi-Fi clearly above WWAN (even if NM gave WWAN a +20000 penalty).
                 let metric = wwan_metric.saturating_add(200);
                 (metric, 150)
             }
@@ -335,8 +442,7 @@ impl StateMachine {
     }
 
     /// Returns true if the current kernel Wi-Fi metric already achieves the desired
-    /// routing order relative to WWAN (e.g. a NM connectivity penalty of 20900 already
-    /// keeps Wi-Fi below WWAN at 700, avoiding redundant `nmcli device modify` calls).
+    /// routing order relative to WWAN.
     pub fn steering_already_satisfied(
         target: Link,
         wifi_metric: Option<u32>,
@@ -354,15 +460,18 @@ impl StateMachine {
     /// Determine what should be probed right now given current link availability,
     /// before calling `step()`.
     pub fn probe_plan(&self, avail: LinkAvailability) -> ProbePlan {
-        if !(avail.wifi_up && avail.wwan_up) {
-            return ProbePlan::Idle;
-        }
-        match self.mode {
-            Mode::PreferWifi | Mode::PreferWwan => ProbePlan::Idle,
-            Mode::Auto => match self.active {
-                Some(Link::Wwan) => ProbePlan::Both,
-                Some(Link::Wifi) if self.wifi_bad_streak > 0 => ProbePlan::Both,
-                Some(Link::Wifi) | None => ProbePlan::WifiOnly,
+        match (avail.wifi_up, avail.wwan_up) {
+            (false, false) => ProbePlan::Idle,
+            (true, false) => ProbePlan::Idle,
+            (false, true) => ProbePlan::WwanOnly,
+            (true, true) => match self.mode {
+                Mode::PreferWifi => ProbePlan::Idle,
+                Mode::PreferWwan => ProbePlan::WwanOnly,
+                Mode::Auto => match self.active {
+                    Some(Link::Wwan) => ProbePlan::Both,
+                    Some(Link::Wifi) if self.wifi_bad_streak > 0 => ProbePlan::Both,
+                    Some(Link::Wifi) | None => ProbePlan::WifiOnly,
+                },
             },
         }
     }
@@ -376,7 +485,7 @@ impl StateMachine {
             self.last_wwan = Some(c.clone());
         }
 
-        // 1. Handle 0 or 1 available link immediately (no probing needed).
+        // 1. Handle 0 or 1 available link.
         match (input.avail.wifi_up, input.avail.wwan_up) {
             (false, false) => {
                 let switched = self.active.is_some();
@@ -386,6 +495,7 @@ impl StateMachine {
                 return Decision {
                     target_link: None,
                     switched,
+                    wwan_action: WwanAction::None,
                     reason: self.last_reason.clone(),
                     next_probe: ProbePlan::Idle,
                 };
@@ -396,18 +506,31 @@ impl StateMachine {
                 return Decision {
                     target_link: Some(Link::Wifi),
                     switched,
+                    wwan_action: WwanAction::None,
                     reason: self.last_reason.clone(),
                     next_probe: ProbePlan::Idle,
                 };
             }
             (false, true) => {
                 let switched = self.transition_to(Link::Wwan, input.now_ms, "only wwan available");
-                self.reset_streaks();
+                self.wifi_bad_streak = 0;
+                self.wifi_good_streak = 0;
+                let wwan_action = self.evaluate_wwan_healing(input.now_ms, input.wwan.as_ref(), false);
+                if let Some(ref wwan) = input.wwan {
+                    if wwan_action == WwanAction::None && !switched {
+                        self.last_reason = format!(
+                            "wwan only [{}] ({})",
+                            self.cellular_tier.as_str(),
+                            summarize_probe(wwan)
+                        );
+                    }
+                }
                 return Decision {
                     target_link: Some(Link::Wwan),
                     switched,
+                    wwan_action,
                     reason: self.last_reason.clone(),
-                    next_probe: ProbePlan::Idle,
+                    next_probe: ProbePlan::WwanOnly,
                 };
             }
             (true, true) => {}
@@ -417,27 +540,30 @@ impl StateMachine {
         match self.mode {
             Mode::PreferWifi => {
                 let switched = self.transition_to(Link::Wifi, input.now_ms, "manual mode: wifi");
+                let wwan_action = self.maybe_bg_restore_5g(input.now_ms);
                 return Decision {
                     target_link: Some(Link::Wifi),
                     switched,
+                    wwan_action,
                     reason: self.last_reason.clone(),
                     next_probe: ProbePlan::Idle,
                 };
             }
             Mode::PreferWwan => {
                 let switched = self.transition_to(Link::Wwan, input.now_ms, "manual mode: wwan");
+                let wwan_action = self.evaluate_wwan_healing(input.now_ms, input.wwan.as_ref(), false);
                 return Decision {
                     target_link: Some(Link::Wwan),
                     switched,
+                    wwan_action,
                     reason: self.last_reason.clone(),
-                    next_probe: ProbePlan::Idle,
+                    next_probe: ProbePlan::WwanOnly,
                 };
             }
             Mode::Auto => {}
         }
 
-        // 3. Initial link selection when both are up and active is None: start on Wi-Fi
-        //    unless the first probe already shows Wi-Fi is hard down and WWAN is healthy.
+        // 3. Initial link selection when both are up and active is None.
         if self.active.is_none() {
             self.active = Some(Link::Wifi);
             self.last_switch_ms = input.now_ms;
@@ -456,6 +582,7 @@ impl StateMachine {
             return Decision {
                 target_link: Some(Link::Wifi),
                 switched: false,
+                wwan_action: WwanAction::None,
                 reason: self.last_reason.clone(),
                 next_probe: ProbePlan::WifiOnly,
             };
@@ -464,10 +591,16 @@ impl StateMachine {
         let degraded = wifi.is_degraded(&self.cfg);
         if !degraded {
             self.wifi_bad_streak = 0;
-            self.last_reason = format_healthy("wifi healthy", wifi);
+            self.wwan_heal_streak = 0;
+            // Wi-Fi is healthy -> silently restore modem back to 5G in the background if it was on 4G fallback!
+            let bg_action = self.maybe_bg_restore_5g(input.now_ms);
+            if bg_action == WwanAction::None {
+                self.last_reason = format_healthy("wifi healthy", wifi);
+            }
             return Decision {
                 target_link: Some(Link::Wifi),
                 switched: false,
+                wwan_action: bg_action,
                 reason: self.last_reason.clone(),
                 next_probe: ProbePlan::WifiOnly,
             };
@@ -476,7 +609,6 @@ impl StateMachine {
         // Wi-Fi is degraded or hard down.
         self.wifi_bad_streak = self.wifi_bad_streak.saturating_add(1);
 
-        // Before switching to WWAN, we MUST have a fresh WWAN probe to verify WWAN is better!
         let Some(ref wwan) = input.wwan else {
             self.last_reason = format!(
                 "wifi degraded ({}); probing wwan before switching",
@@ -485,12 +617,12 @@ impl StateMachine {
             return Decision {
                 target_link: Some(Link::Wifi),
                 switched: false,
+                wwan_action: WwanAction::None,
                 reason: self.last_reason.clone(),
                 next_probe: ProbePlan::Both,
             };
         };
 
-        // Check whether Wi-Fi has met the failure count (hard down triggers immediately once WWAN is verified).
         let required_fails = if wifi.is_hard_down() {
             1
         } else {
@@ -498,15 +630,20 @@ impl StateMachine {
         };
 
         if self.wifi_bad_streak < required_fails {
-            self.last_reason = format!(
-                "wifi degraded ({}/{}, {}); monitoring both",
-                self.wifi_bad_streak,
-                required_fails,
-                summarize_probe(wifi)
-            );
+            // Even while confirming Wi-Fi degradation, track if WWAN is also sick.
+            let wwan_action = self.evaluate_wwan_healing(input.now_ms, Some(wwan), false);
+            if wwan_action == WwanAction::None {
+                self.last_reason = format!(
+                    "wifi degraded ({}/{}, {}); monitoring both",
+                    self.wifi_bad_streak,
+                    required_fails,
+                    summarize_probe(wifi)
+                );
+            }
             return Decision {
                 target_link: Some(Link::Wifi),
                 switched: false,
+                wwan_action,
                 reason: self.last_reason.clone(),
                 next_probe: ProbePlan::Both,
             };
@@ -514,6 +651,11 @@ impl StateMachine {
 
         // Head-to-head comparison: ONLY switch to WWAN if WWAN is actually clearly better!
         if self.wwan_is_worth_switching_to(wifi, wwan) {
+            if wwan.warrants_wwan_heal(&self.cfg) {
+                self.wwan_heal_streak = self.wwan_heal_streak.saturating_add(1);
+            } else {
+                self.wwan_heal_streak = 0;
+            }
             let reason = format!(
                 "failover wifi->wwan (wifi: {}, wwan: {})",
                 summarize_probe(wifi),
@@ -524,20 +666,27 @@ impl StateMachine {
             return Decision {
                 target_link: Some(Link::Wwan),
                 switched,
+                wwan_action: WwanAction::None,
                 reason: self.last_reason.clone(),
                 next_probe: ProbePlan::Both,
             };
         }
 
-        // Stay on Wi-Fi because WWAN is not better.
-        self.last_reason = format!(
-            "staying on wifi: wwan not better (wifi: {}, wwan: {})",
-            summarize_probe(wifi),
-            summarize_probe(wwan)
-        );
+        // BOTH Wi-Fi AND WWAN are bad right now! Tirelessly try healing WWAN (5G -> 4G-pref -> 4G-only -> reconnect)
+        // while keeping traffic on Wi-Fi until WWAN beats it!
+        let wwan_action = self.evaluate_wwan_healing(input.now_ms, Some(wwan), false);
+        if wwan_action == WwanAction::None {
+            self.last_reason = format!(
+                "staying on wifi: wwan not better [{}] (wifi: {}, wwan: {})",
+                self.cellular_tier.as_str(),
+                summarize_probe(wifi),
+                summarize_probe(wwan)
+            );
+        }
         Decision {
             target_link: Some(Link::Wifi),
             switched: false,
+            wwan_action,
             reason: self.last_reason.clone(),
             next_probe: ProbePlan::Both,
         }
@@ -548,6 +697,7 @@ impl StateMachine {
             return Decision {
                 target_link: Some(Link::Wwan),
                 switched: false,
+                wwan_action: WwanAction::None,
                 reason: self.last_reason.clone(),
                 next_probe: ProbePlan::Both,
             };
@@ -572,6 +722,7 @@ impl StateMachine {
                 return Decision {
                     target_link: Some(Link::Wifi),
                     switched,
+                    wwan_action: WwanAction::None,
                     reason: self.last_reason.clone(),
                     next_probe: ProbePlan::WifiOnly,
                 };
@@ -605,8 +756,22 @@ impl StateMachine {
             return Decision {
                 target_link: Some(Link::Wifi),
                 switched,
+                wwan_action: WwanAction::None,
                 reason: self.last_reason.clone(),
                 next_probe: ProbePlan::WifiOnly,
+            };
+        }
+
+        // If Wi-Fi cannot rescue us right now, evaluate WWAN self-healing ladder (and 15m 5G restore).
+        let wifi_can_rescue = !wifi.is_degraded(&self.cfg);
+        let wwan_action = self.evaluate_wwan_healing(input.now_ms, Some(wwan), wifi_can_rescue);
+        if wwan_action != WwanAction::None {
+            return Decision {
+                target_link: Some(Link::Wwan),
+                switched: false,
+                wwan_action,
+                reason: self.last_reason.clone(),
+                next_probe: ProbePlan::Both,
             };
         }
 
@@ -617,7 +782,8 @@ impl StateMachine {
                 .saturating_sub(held_ms)
                 .div_ceil(1000);
             self.last_reason = format!(
-                "wwan active; wifi recovering ({}/{}, hold {}s left; wifi: {}, wwan: {})",
+                "wwan active [{}]; wifi recovering ({}/{}, hold {}s left; wifi: {}, wwan: {})",
+                self.cellular_tier.as_str(),
                 self.wifi_good_streak,
                 self.cfg.recover_consecutive,
                 remaining_s,
@@ -626,7 +792,8 @@ impl StateMachine {
             );
         } else {
             self.last_reason = format!(
-                "wwan active (wwan: {}, wifi: {})",
+                "wwan active [{}] (wwan: {}, wifi: {})",
+                self.cellular_tier.as_str(),
                 summarize_probe(wwan),
                 summarize_probe(wifi)
             );
@@ -635,21 +802,146 @@ impl StateMachine {
         Decision {
             target_link: Some(Link::Wwan),
             switched: false,
+            wwan_action: WwanAction::None,
             reason: self.last_reason.clone(),
             next_probe: ProbePlan::Both,
         }
     }
 
+    /// Evaluate the cellular self-healing ladder (`5g-auto -> 4g-pref -> 4g-only -> reconnect -> cycle`).
+    fn evaluate_wwan_healing(
+        &mut self,
+        now_ms: u64,
+        wwan: Option<&ProbeResult>,
+        wifi_is_healthy: bool,
+    ) -> WwanAction {
+        let Some(wwan) = wwan else {
+            return WwanAction::None;
+        };
+
+        // Respect settle cooldown after a modem change so the radio has time to re-register.
+        if self.has_taken_wwan_action {
+            let cooldown = if self.reconnected_at_only4g {
+                self.cfg.wwan_cycle_backoff_ms
+            } else {
+                self.cfg.wwan_settle_ms
+            };
+            if now_ms.saturating_sub(self.last_wwan_action_ms) < cooldown {
+                return WwanAction::None;
+            }
+        }
+
+        if !wwan.warrants_wwan_heal(&self.cfg) {
+            // WWAN is healthy on this tier!
+            self.wwan_heal_streak = 0;
+            self.reconnected_at_only4g = false;
+
+            // If we have been stably running on 4G fallback for a long time (e.g. 15 min),
+            // retry 5G once so we do not stay stuck on 4G forever after leaving a bad tower.
+            if self.cellular_tier != CellularTier::Auto5g
+                && now_ms.saturating_sub(self.wwan_tier_entered_ms) >= self.cfg.wwan_restore_5g_ms
+            {
+                self.cellular_tier = CellularTier::Auto5g;
+                self.wwan_tier_entered_ms = now_ms;
+                self.last_wwan_action_ms = now_ms;
+                self.has_taken_wwan_action = true;
+                self.wwan_heal_count = self.wwan_heal_count.saturating_add(1);
+                self.last_reason = "retrying 5g-auto after stable 4g fallback period".to_string();
+                return WwanAction::SetTier(CellularTier::Auto5g);
+            }
+            return WwanAction::None;
+        }
+
+        // If Wi-Fi is healthy, let Wi-Fi rescue us instead of thrashing the modem.
+        if wifi_is_healthy {
+            return WwanAction::None;
+        }
+
+        self.wwan_heal_streak = self.wwan_heal_streak.saturating_add(1);
+        let required = if wwan.is_hard_down() {
+            2.min(self.cfg.wwan_heal_consecutive.max(1))
+        } else {
+            self.cfg.wwan_heal_consecutive.max(1)
+        };
+
+        if self.wwan_heal_streak < required {
+            return WwanAction::None;
+        }
+
+        // Escalate to the next tier on the ladder!
+        self.wwan_heal_streak = 0;
+        self.last_wwan_action_ms = now_ms;
+        self.has_taken_wwan_action = true;
+        self.wwan_heal_count = self.wwan_heal_count.saturating_add(1);
+
+        match self.cellular_tier {
+            CellularTier::Auto5g => {
+                self.cellular_tier = CellularTier::Prefer4g;
+                self.wwan_tier_entered_ms = now_ms;
+                self.reconnected_at_only4g = false;
+                self.last_reason = format!(
+                    "wwan healing: 5g-auto -> 4g-pref ({})",
+                    summarize_probe(wwan)
+                );
+                WwanAction::SetTier(CellularTier::Prefer4g)
+            }
+            CellularTier::Prefer4g => {
+                self.cellular_tier = CellularTier::Only4g;
+                self.wwan_tier_entered_ms = now_ms;
+                self.reconnected_at_only4g = false;
+                self.last_reason = format!(
+                    "wwan healing: 4g-pref -> 4g-only ({})",
+                    summarize_probe(wwan)
+                );
+                WwanAction::SetTier(CellularTier::Only4g)
+            }
+            CellularTier::Only4g if !self.reconnected_at_only4g => {
+                self.reconnected_at_only4g = true;
+                self.last_reason = format!(
+                    "wwan healing: reconnecting bearer on 4g-only ({})",
+                    summarize_probe(wwan)
+                );
+                WwanAction::ReconnectBearer
+            }
+            CellularTier::Only4g => {
+                // Full cycle exhausted after backoff: cycle back to 5g-auto tirelessly.
+                self.cellular_tier = CellularTier::Auto5g;
+                self.wwan_tier_entered_ms = now_ms;
+                self.reconnected_at_only4g = false;
+                self.last_reason = format!(
+                    "wwan healing: cycling back to 5g-auto ({})",
+                    summarize_probe(wwan)
+                );
+                WwanAction::SetTier(CellularTier::Auto5g)
+            }
+        }
+    }
+
+    /// Silently restore modem back to `Auto5g` when traffic is safely on healthy Wi-Fi.
+    fn maybe_bg_restore_5g(&mut self, now_ms: u64) -> WwanAction {
+        if self.cellular_tier == CellularTier::Auto5g {
+            return WwanAction::None;
+        }
+        if now_ms.saturating_sub(self.wwan_tier_entered_ms) < self.cfg.wwan_bg_restore_delay_ms {
+            return WwanAction::None;
+        }
+        self.cellular_tier = CellularTier::Auto5g;
+        self.wwan_tier_entered_ms = now_ms;
+        self.last_wwan_action_ms = now_ms;
+        self.has_taken_wwan_action = true;
+        self.reconnected_at_only4g = false;
+        self.wwan_heal_streak = 0;
+        self.last_reason = "restored wwan to 5g-auto in background while on healthy wifi".to_string();
+        WwanAction::SetTier(CellularTier::Auto5g)
+    }
+
     fn wwan_is_worth_switching_to(&self, wifi: &ProbeResult, wwan: &ProbeResult) -> bool {
-        // Never switch to a completely unusable WWAN link.
         if wwan.is_hard_down() {
             return false;
         }
-        // If Wi-Fi is hard down (100% loss or captive portal), any working WWAN is worth it.
         if wifi.is_hard_down() {
             return true;
         }
-        // When roaming, require WWAN to be substantially better (avoid burning roaming cap on mild Wi-Fi lag).
         let required_margin = if self.cfg.wwan_roaming {
             self.cfg.switch_to_wwan_min_improvement * 3.0
         } else {
@@ -670,7 +962,6 @@ impl StateMachine {
         let Some(wwan_rtt) = wwan.median_rtt_ms else {
             return true;
         };
-        // When roaming, prefer returning to any clean Wi-Fi generously.
         let margin = if self.cfg.wwan_roaming {
             self.cfg.wifi_rtt_margin_ms * 3.0
         } else {
@@ -737,6 +1028,13 @@ mod tests {
         }
     }
 
+    fn wwan_only() -> LinkAvailability {
+        LinkAvailability {
+            wifi_up: false,
+            wwan_up: true,
+        }
+    }
+
     fn good_wifi(rtt: f64) -> ProbeResult {
         ProbeResult {
             loss_pct: 0.0,
@@ -767,6 +1065,16 @@ mod tests {
         }
     }
 
+    fn lossy_wwan(loss_pct: f64) -> ProbeResult {
+        ProbeResult {
+            loss_pct,
+            median_rtt_ms: Some(35.0),
+            jitter_ms: Some(10.0),
+            http: HttpStatus::Ok,
+            rssi_dbm: None,
+        }
+    }
+
     #[test]
     fn healthy_wifi_stays_wifi_and_keeps_wwan_idle() {
         let mut sm = StateMachine::new(Config::default());
@@ -778,6 +1086,7 @@ mod tests {
         });
         assert_eq!(d.target_link, Some(Link::Wifi));
         assert!(!d.switched);
+        assert_eq!(d.wwan_action, WwanAction::None);
         assert_eq!(d.next_probe, ProbePlan::WifiOnly);
         assert_eq!(sm.probe_plan(both_up()), ProbePlan::WifiOnly);
     }
@@ -792,7 +1101,6 @@ mod tests {
             wwan: None,
         });
 
-        // First degraded sample with no WWAN probe yet -> must NOT switch blindly!
         let d1 = sm.step(TickInput {
             now_ms: 6_000,
             avail: both_up(),
@@ -803,7 +1111,6 @@ mod tests {
         assert!(!d1.switched);
         assert_eq!(d1.next_probe, ProbePlan::Both);
 
-        // Second degraded sample with healthy WWAN -> switches cleanly to WWAN!
         let d2 = sm.step(TickInput {
             now_ms: 11_000,
             avail: both_up(),
@@ -845,7 +1152,6 @@ mod tests {
             assert!(!d.switched);
         }
 
-        // Also never switch to a 100%-loss WWAN even if Wi-Fi is captive portal.
         let dead_wwan = ProbeResult {
             loss_pct: 100.0,
             median_rtt_ms: None,
@@ -886,7 +1192,6 @@ mod tests {
     #[test]
     fn does_not_recover_to_mediocre_wifi_when_5g_sa_is_much_faster() {
         let mut sm = StateMachine::new(Config::default());
-        // Fail over to WWAN at t=5_000.
         sm.step(TickInput {
             now_ms: 5_000,
             avail: both_up(),
@@ -895,7 +1200,6 @@ mod tests {
         });
         assert_eq!(sm.active, Some(Link::Wwan));
 
-        // Mediocre 55ms Wi-Fi vs 14ms 5G SA (exceeds 14 + 25 = 39ms margin).
         let mediocre_wifi = good_wifi(55.0);
         for i in 1..=10 {
             let d = sm.step(TickInput {
@@ -920,7 +1224,6 @@ mod tests {
         });
         assert_eq!(sm.active, Some(Link::Wwan));
 
-        // 3 clean samples before hold elapsed -> stay on WWAN.
         for t in [10_000, 15_000, 20_000] {
             let d = sm.step(TickInput {
                 now_ms: t,
@@ -932,7 +1235,6 @@ mod tests {
             assert!(!d.switched);
         }
 
-        // 4th clean sample still before 30s hold (t=25_000 < 35_000) -> stay on WWAN.
         let d_hold = sm.step(TickInput {
             now_ms: 25_000,
             avail: both_up(),
@@ -942,7 +1244,6 @@ mod tests {
         assert_eq!(d_hold.target_link, Some(Link::Wwan));
         assert!(!d_hold.switched);
 
-        // Clean sample after 30s hold (t=36_000) -> recover cleanly to Wi-Fi!
         let d_rec = sm.step(TickInput {
             now_ms: 36_000,
             avail: both_up(),
@@ -965,7 +1266,6 @@ mod tests {
         });
         assert_eq!(sm.active, Some(Link::Wwan));
 
-        // 5 seconds later WWAN drops in a tunnel while Wi-Fi works!
         let dead_wwan = ProbeResult {
             loss_pct: 100.0,
             median_rtt_ms: None,
@@ -984,20 +1284,140 @@ mod tests {
     }
 
     #[test]
-    fn single_link_returns_idle_probe_plan() {
+    fn wwan_only_probes_wwan_for_self_healing() {
         let mut sm = StateMachine::new(Config::default());
         let d = sm.step(TickInput {
             now_ms: 1_000,
-            avail: LinkAvailability {
-                wifi_up: false,
-                wwan_up: true,
-            },
+            avail: wwan_only(),
             wifi: None,
             wwan: None,
         });
         assert_eq!(d.target_link, Some(Link::Wwan));
         assert!(d.switched);
-        assert_eq!(d.next_probe, ProbePlan::Idle);
+        assert_eq!(d.next_probe, ProbePlan::WwanOnly);
+        assert_eq!(sm.probe_plan(wwan_only()), ProbePlan::WwanOnly);
+    }
+
+    #[test]
+    fn tireless_wwan_ladder_escalates_5g_to_4g_pref_to_4g_only_to_reconnect_and_cycles() {
+        let mut sm = StateMachine::new(Config::default());
+        let bad = lossy_wwan(25.0);
+
+        // 3 consecutive lossy rounds on 5g-auto -> escalates to 4g-pref.
+        assert_eq!(
+            sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) }).wwan_action,
+            WwanAction::None
+        );
+        assert_eq!(
+            sm.step(TickInput { now_ms: 4_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) }).wwan_action,
+            WwanAction::None
+        );
+        let d1 = sm.step(TickInput { now_ms: 7_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        assert_eq!(d1.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+        assert_eq!(sm.cellular_tier, CellularTier::Prefer4g);
+
+        // During 20s settle window, must NOT escalate again!
+        for t in [10_000, 15_000, 20_000, 25_000] {
+            let d = sm.step(TickInput { now_ms: t, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+            assert_eq!(d.wwan_action, WwanAction::None);
+        }
+
+        // After settle (t >= 27_000), 3 more bad rounds -> escalates to 4g-only.
+        sm.step(TickInput { now_ms: 28_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        sm.step(TickInput { now_ms: 31_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        let d2 = sm.step(TickInput { now_ms: 34_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        assert_eq!(d2.wwan_action, WwanAction::SetTier(CellularTier::Only4g));
+        assert_eq!(sm.cellular_tier, CellularTier::Only4g);
+
+        // After settle (t >= 54_000), 3 more bad rounds -> ReconnectBearer.
+        sm.step(TickInput { now_ms: 55_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        sm.step(TickInput { now_ms: 58_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        let d3 = sm.step(TickInput { now_ms: 61_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        assert_eq!(d3.wwan_action, WwanAction::ReconnectBearer);
+
+        // After 60s cycle backoff (t >= 121_000), 3 more bad rounds -> cycles back to 5g-auto tirelessly!
+        sm.step(TickInput { now_ms: 122_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        sm.step(TickInput { now_ms: 125_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        let d4 = sm.step(TickInput { now_ms: 128_000, avail: wwan_only(), wifi: None, wwan: Some(bad) });
+        assert_eq!(d4.wwan_action, WwanAction::SetTier(CellularTier::Auto5g));
+        assert_eq!(sm.cellular_tier, CellularTier::Auto5g);
+    }
+
+    #[test]
+    fn both_wifi_and_5g_sa_bad_triggers_wwan_healing_to_rescue_connection() {
+        let mut sm = StateMachine::new(Config::default());
+        let laggy_wifi = bad_wifi(Some(180.0), 15.0, HttpStatus::Ok);
+        let worse_sa = lossy_wwan(35.0);
+
+        // 3 rounds where BOTH Wi-Fi and 5G SA are bad (and SA is worse, so traffic stays on Wi-Fi)
+        // -> escalates WWAN to 4g-pref in the background while keeping Wi-Fi active!
+        sm.step(TickInput { now_ms: 1_000, avail: both_up(), wifi: Some(laggy_wifi.clone()), wwan: Some(worse_sa.clone()) });
+        sm.step(TickInput { now_ms: 4_000, avail: both_up(), wifi: Some(laggy_wifi.clone()), wwan: Some(worse_sa.clone()) });
+        let d = sm.step(TickInput { now_ms: 7_000, avail: both_up(), wifi: Some(laggy_wifi.clone()), wwan: Some(worse_sa) });
+        assert_eq!(d.target_link, Some(Link::Wifi));
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+
+        // Now WWAN on 4G-pref / NSA is crisp (22ms, 0% loss) -> immediately switches traffic to WWAN!
+        let d_win = sm.step(TickInput {
+            now_ms: 28_000,
+            avail: both_up(),
+            wifi: Some(laggy_wifi),
+            wwan: Some(good_wwan(22.0)),
+        });
+        assert_eq!(d_win.target_link, Some(Link::Wwan));
+        assert!(d_win.switched);
+        assert_eq!(d_win.wwan_action, WwanAction::None);
+    }
+
+    #[test]
+    fn silently_restores_5g_in_background_when_back_on_healthy_wifi() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.set_cellular_tier(CellularTier::Only4g, 10_000);
+        sm.active = Some(Link::Wifi);
+
+        // Too soon (< 60s) -> wait.
+        let d1 = sm.step(TickInput {
+            now_ms: 40_000,
+            avail: both_up(),
+            wifi: Some(good_wifi(12.0)),
+            wwan: None,
+        });
+        assert_eq!(d1.wwan_action, WwanAction::None);
+
+        // After 60s on healthy Wi-Fi -> silently restores modem to 5g-auto!
+        let d2 = sm.step(TickInput {
+            now_ms: 75_000,
+            avail: both_up(),
+            wifi: Some(good_wifi(12.0)),
+            wwan: None,
+        });
+        assert_eq!(d2.wwan_action, WwanAction::SetTier(CellularTier::Auto5g));
+        assert_eq!(sm.cellular_tier, CellularTier::Auto5g);
+    }
+
+    #[test]
+    fn retries_5g_after_long_stable_4g_period_when_cellular_only() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.set_cellular_tier(CellularTier::Only4g, 10_000);
+
+        // Stable on 4G for 10 min -> stays on 4G.
+        let d1 = sm.step(TickInput {
+            now_ms: 610_000,
+            avail: wwan_only(),
+            wifi: None,
+            wwan: Some(good_wwan(25.0)),
+        });
+        assert_eq!(d1.wwan_action, WwanAction::None);
+
+        // After 15 min (900_000 ms) -> retries 5g-auto!
+        let d2 = sm.step(TickInput {
+            now_ms: 920_000,
+            avail: wwan_only(),
+            wifi: None,
+            wwan: Some(good_wwan(25.0)),
+        });
+        assert_eq!(d2.wwan_action, WwanAction::SetTier(CellularTier::Auto5g));
+        assert_eq!(sm.cellular_tier, CellularTier::Auto5g);
     }
 
     #[test]
@@ -1012,7 +1432,7 @@ mod tests {
         });
         assert_eq!(d.target_link, Some(Link::Wwan));
         assert!(d.switched);
-        assert_eq!(d.next_probe, ProbePlan::Idle);
+        assert_eq!(d.next_probe, ProbePlan::WwanOnly);
     }
 
     #[test]

@@ -11,9 +11,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::nm::UplinkSnapshot;
+use crate::nm::{ModemInfo, UplinkSnapshot};
 use crate::probe::ProbeConfig;
-use crate::state::{Config, Link, LinkAvailability, Mode, ProbePlan, ProbeResult, StateMachine, TickInput, summarize_probe};
+use crate::state::{
+    CellularTier, Config, Link, LinkAvailability, Mode, ProbePlan, ProbeResult, StateMachine,
+    TickInput, WwanAction, summarize_probe,
+};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -24,8 +27,10 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 struct SharedState {
     sm: StateMachine,
     uplinks: UplinkSnapshot,
+    modem: ModemInfo,
     applied_wifi_metric: Option<u32>,
     applied_wifi_dns: Option<i32>,
+    pending_manual_tier: Option<CellularTier>,
     dry_run: bool,
     started_at: Instant,
     wake_seq: u64,
@@ -49,6 +54,7 @@ fn main() {
         "run" => cmd_run(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "mode" => cmd_mode(&args[1..]),
+        "cellular" => cmd_cellular(&args[1..]),
         "probe" => cmd_probe(),
         "help" | "-h" | "--help" => {
             print_usage();
@@ -76,6 +82,7 @@ Usage:
   bestlinkd run [--interval <sec>] [--dry-run]   Run the steering daemon
   bestlinkd status [--json]                      Show live daemon status
   bestlinkd mode <auto|wifi|wwan>                Set steering mode
+  bestlinkd cellular <5g|4g-pref|4g>             Set cellular radio tier
   bestlinkd probe                                One-shot live probe of Wi-Fi and WWAN
   bestlinkd help                                 Show this help"
     );
@@ -121,13 +128,15 @@ fn cmd_probe() -> Result<(), String> {
 
     match (&uplinks.wwan, wwan_res) {
         (Some(dev), Some(Ok(p))) => {
-            let roaming = nm::is_wwan_roaming();
+            let modem = nm::query_modem_info();
+            let tech = modem.access_tech.as_deref().unwrap_or("unknown");
             println!(
-                "WWAN   {} ({}) metric={:?} roaming={} -> {} [score={:.1}]",
+                "WWAN   {} ({}) tech={} metric={:?} roaming={} -> {} [score={:.1}]",
                 dev.ip_iface,
                 dev.connection,
+                tech,
                 dev.route_metric,
-                roaming,
+                modem.roaming,
                 summarize_probe(&p),
                 p.penalty_score()
             );
@@ -186,6 +195,18 @@ fn cmd_mode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_cellular(args: &[String]) -> Result<(), String> {
+    let Some(val) = args.first() else {
+        return Err("missing cellular tier (expected: 5g, 4g-pref, or 4g)".to_string());
+    };
+    let Some(tier) = CellularTier::parse(val) else {
+        return Err(format!("invalid cellular tier '{val}' (expected: 5g, 4g-pref, or 4g)"));
+    };
+    let resp = send_ipc(&format!("cellular {}", tier.as_str()))?;
+    print!("{resp}");
+    Ok(())
+}
+
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut interval_sec: u64 = 3;
     let mut dry_run = false;
@@ -224,8 +245,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         Mutex::new(SharedState {
             sm: StateMachine::new(Config::default()),
             uplinks: UplinkSnapshot::default(),
+            modem: ModemInfo::default(),
             applied_wifi_metric: None,
             applied_wifi_dns: None,
+            pending_manual_tier: None,
             dry_run,
             started_at: Instant::now(),
             wake_seq: 0,
@@ -245,10 +268,21 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let probe_interval = Duration::from_secs(interval_sec);
     let mut round: u64 = 0;
-    let mut last_roaming_check = Instant::now() - Duration::from_secs(120);
+    let mut last_modem_check = Instant::now() - Duration::from_secs(120);
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
         round = round.wrapping_add(1);
+
+        // Execute any manual cellular tier request queued via IPC first.
+        let manual_tier = {
+            let mut guard = shared.0.lock().unwrap();
+            guard.pending_manual_tier.take()
+        };
+        if let Some(tier) = manual_tier {
+            execute_wwan_action(WwanAction::SetTier(tier), None, dry_run);
+            last_modem_check = Instant::now() - Duration::from_secs(120);
+        }
+
         let uplinks = match nm::discover_uplinks() {
             Ok(u) => u,
             Err(e) => {
@@ -263,15 +297,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             wwan_up: uplinks.wwan.as_ref().is_some_and(|c| c.route_metric.is_some()),
         };
 
-        // Refresh cellular roaming flag periodically when WWAN is up.
-        if avail.wwan_up && last_roaming_check.elapsed() >= Duration::from_secs(60) {
-            let roaming = nm::is_wwan_roaming();
-            last_roaming_check = Instant::now();
+        // Refresh cellular roaming + access tech periodically when WWAN is present.
+        if uplinks.wwan.is_some() && last_modem_check.elapsed() >= Duration::from_secs(30) {
+            let info = nm::query_modem_info();
+            last_modem_check = Instant::now();
             let mut guard = shared.0.lock().unwrap();
-            if guard.sm.cfg.wwan_roaming != roaming {
-                eprintln!("[bestlinkd] wwan roaming={roaming}");
-                guard.sm.cfg.wwan_roaming = roaming;
+            if guard.sm.cfg.wwan_roaming != info.roaming {
+                eprintln!("[bestlinkd] wwan roaming={}", info.roaming);
+                guard.sm.cfg.wwan_roaming = info.roaming;
             }
+            guard.modem = info;
         }
 
         let (plan, cfg_snapshot) = {
@@ -279,12 +314,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             (guard.sm.probe_plan(avail), guard.sm.cfg.clone())
         };
 
-        // Run HTTP 204 every round when probing both or on first round, and every 4th round
-        // during healthy Wi-Fi to minimize overhead while still catching captive portals.
         let check_http_wifi = match plan {
             ProbePlan::Both => true,
             ProbePlan::WifiOnly => round % 4 == 1,
-            ProbePlan::Idle => false,
+            ProbePlan::WwanOnly | ProbePlan::Idle => false,
         };
 
         let (wifi_probe, wwan_probe) = match plan {
@@ -315,6 +348,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
                 (w_res, c_res)
             }
+            ProbePlan::WwanOnly => {
+                let c_res = uplinks.wwan.as_ref().and_then(|dev| {
+                    let pcfg = ProbeConfig {
+                        check_http: round % 3 == 1,
+                        ..ProbeConfig::default()
+                    };
+                    probe::probe_interface(&dev.ip_iface, &pcfg, false).ok()
+                });
+                (None, c_res)
+            }
             ProbePlan::Both => {
                 let wifi_iface = uplinks.wifi.as_ref().map(|d| d.ip_iface.clone());
                 let wwan_iface = uplinks.wwan.as_ref().map(|d| d.ip_iface.clone());
@@ -338,7 +381,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         };
 
-        let (decision, desired_steering) = {
+        let (decision, desired_steering, wwan_conn_name) = {
             let mut guard = shared.0.lock().unwrap();
             let now_ms = guard.started_at.elapsed().as_millis() as u64;
             let dec = guard.sm.step(TickInput {
@@ -373,7 +416,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     None
                 }
             };
-            (dec, steering)
+            let wwan_conn = uplinks.wwan.as_ref().map(|d| d.connection.clone());
+            (dec, steering, wwan_conn)
         };
 
         if decision.switched {
@@ -409,10 +453,20 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         }
 
+        if decision.wwan_action != WwanAction::None {
+            eprintln!("[bestlinkd] {}", decision.reason);
+            execute_wwan_action(decision.wwan_action, wwan_conn_name.as_deref(), dry_run);
+            // Force a fresh modem tech check after settling.
+            last_modem_check = Instant::now() - Duration::from_secs(20);
+        }
+
         let sleep_dur = {
             let guard = shared.0.lock().unwrap();
             if guard.sm.active == Some(Link::Wifi) && guard.sm.wifi_bad_streak > 0 {
                 Duration::from_secs(2).min(probe_interval)
+            } else if decision.next_probe == ProbePlan::WwanOnly && guard.sm.wwan_heal_streak == 0 {
+                // Gentle 8s heartbeat when stably on cellular-only; speeds up immediately if a bad round occurs.
+                Duration::from_secs(8).max(probe_interval)
             } else {
                 probe_interval
             }
@@ -425,6 +479,36 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let _ = ipc_thread.join();
     let _ = std::fs::remove_file(&sock_path);
     Ok(())
+}
+
+fn execute_wwan_action(action: WwanAction, wwan_conn_name: Option<&str>, dry_run: bool) {
+    match action {
+        WwanAction::None => {}
+        WwanAction::SetTier(tier) => {
+            if dry_run {
+                eprintln!("[bestlinkd] [dry-run] would set cellular tier -> {}", tier.as_str());
+                return;
+            }
+            match nm::apply_cellular_tier(tier) {
+                Ok(()) => eprintln!("[bestlinkd] applied cellular tier -> {}", tier.as_str()),
+                Err(e) => eprintln!("[bestlinkd] cellular tier switch failed: {e}"),
+            }
+        }
+        WwanAction::ReconnectBearer => {
+            let Some(conn) = wwan_conn_name else {
+                eprintln!("[bestlinkd] cannot reconnect bearer: no active wwan connection name");
+                return;
+            };
+            if dry_run {
+                eprintln!("[bestlinkd] [dry-run] would reconnect wwan connection '{conn}'");
+                return;
+            }
+            match nm::reconnect_wwan_connection(conn) {
+                Ok(()) => eprintln!("[bestlinkd] reconnected wwan connection '{conn}'"),
+                Err(e) => eprintln!("[bestlinkd] wwan reconnect failed: {e}"),
+            }
+        }
+    }
 }
 
 fn sleep_or_wake(shared: &Arc<(Mutex<SharedState>, Condvar)>, dur: Duration) {
@@ -488,6 +572,18 @@ fn handle_ipc_client(mut stream: UnixStream, shared: &Arc<(Mutex<SharedState>, C
         } else {
             format!("error: invalid mode '{rest}'\n")
         }
+    } else if let Some(rest) = cmd.strip_prefix("cellular ") {
+        if let Some(tier) = CellularTier::parse(rest) {
+            let mut g = lock.lock().unwrap();
+            let now_ms = g.started_at.elapsed().as_millis() as u64;
+            g.sm.set_cellular_tier(tier, now_ms);
+            g.pending_manual_tier = Some(tier);
+            g.wake_seq = g.wake_seq.wrapping_add(1);
+            cvar.notify_all();
+            format!("cellular tier set to {}\n", tier.as_str())
+        } else {
+            format!("error: invalid cellular tier '{rest}'\n")
+        }
     } else {
         format!("error: unknown command '{cmd}'\n")
     };
@@ -499,9 +595,10 @@ fn format_human_status(st: &SharedState) -> String {
     let active = st.sm.active.map(Link::as_str).unwrap_or("none");
     let mut s = String::new();
     s.push_str(&format!(
-        "active:   {active} (mode: {}, switches: {}, uptime: {}s{})\n",
+        "active:   {active} (mode: {}, switches: {}, heals: {}, uptime: {}s{})\n",
         st.sm.mode.as_str(),
         st.sm.switch_count,
+        st.sm.wwan_heal_count,
         st.started_at.elapsed().as_secs(),
         if st.dry_run { ", dry-run" } else { "" }
     ));
@@ -531,9 +628,15 @@ fn format_human_status(st: &SharedState) -> String {
                 .as_ref()
                 .map(summarize_probe)
                 .unwrap_or_else(|| "not probed (idle)".to_string());
+            let tech = st.modem.access_tech.as_deref().unwrap_or("unknown");
             s.push_str(&format!(
-                "wwan:     {} ({}) metric={:?} roaming={} | {probe_s}\n",
-                dev.ip_iface, dev.connection, dev.route_metric, st.sm.cfg.wwan_roaming
+                "wwan:     {} ({}) tech={} tier={} metric={:?} roaming={} | {probe_s}\n",
+                dev.ip_iface,
+                dev.connection,
+                tech,
+                st.sm.cellular_tier.as_str(),
+                dev.route_metric,
+                st.sm.cfg.wwan_roaming
             ));
         }
         None => s.push_str("wwan:     disconnected\n"),
@@ -575,15 +678,24 @@ fn format_json_status(st: &SharedState) -> String {
         .and_then(|d| d.route_metric)
         .map(|m| m.to_string())
         .unwrap_or_else(|| "null".to_string());
+    let wwan_tech = st
+        .modem
+        .access_tech
+        .as_ref()
+        .map(|t| format!("\"{}\"", json_escape(t)))
+        .unwrap_or_else(|| "null".to_string());
 
     format!(
-        "{{\"active\":{active},\"mode\":\"{}\",\"switches\":{},\"uptime_s\":{},\"dry_run\":{},\"roaming\":{},\"reason\":\"{}\",\"wifi\":{{\"connection\":{wifi_conn},\"metric\":{wifi_metric},\"probe\":{wifi_json}}},\"wwan\":{{\"connection\":{wwan_conn},\"metric\":{wwan_metric},\"probe\":{wwan_json}}}}}\n",
+        "{{\"active\":{active},\"mode\":\"{}\",\"switches\":{},\"wwan_heals\":{},\"cellular_tier\":\"{}\",\"uptime_s\":{},\"dry_run\":{},\"roaming\":{},\"reason\":\"{}\",\"wifi\":{{\"connection\":{wifi_conn},\"metric\":{wifi_metric},\"probe\":{wifi_json}}},\"wwan\":{{\"connection\":{wwan_conn},\"tech\":{wwan_tech},\"tier\":\"{}\",\"metric\":{wwan_metric},\"probe\":{wwan_json}}}}}\n",
         st.sm.mode.as_str(),
         st.sm.switch_count,
+        st.sm.wwan_heal_count,
+        st.sm.cellular_tier.as_str(),
         st.started_at.elapsed().as_secs(),
         st.dry_run,
         st.sm.cfg.wwan_roaming,
         json_escape(&st.sm.last_reason),
+        st.sm.cellular_tier.as_str(),
     )
 }
 

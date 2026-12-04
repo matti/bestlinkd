@@ -218,9 +218,11 @@ class BestlinkIndicator extends PanelMenu.Button {
             this._icon.icon_name = 'network-cellular-signal-excellent-symbolic';
             this._label.add_style_class_name('bestlinkd-label-wwan');
             const rtt = st.wwan?.probe?.median_rtt_ms;
+            const tech = st.wwan?.tech || '';
+            const radioLabel = tech.includes('5gnr') ? '5G' : (tech.includes('lte') ? '4G' : '5G');
             this._label.text = rtt !== null && rtt !== undefined
-                ? `5G${pinned} ${Math.round(rtt)}ms`
-                : `5G${pinned}`;
+                ? `${radioLabel}${pinned} ${Math.round(rtt)}ms`
+                : `${radioLabel}${pinned}`;
         } else {
             this._icon.icon_name = 'network-offline-symbolic';
             this._label.remove_style_class_name('bestlinkd-label-wwan');
@@ -242,9 +244,11 @@ class BestlinkIndicator extends PanelMenu.Button {
         if (st.wwan?.connection) {
             const m = st.wwan.metric !== null && st.wwan.metric !== undefined ? `m=${st.wwan.metric}` : 'no route';
             const roam = st.roaming ? ', roaming' : '';
-            this._wwanItem.label.text = `5G (${st.wwan.connection}${roam}): ${formatProbeSummary(st.wwan.probe)} [${m}]`;
+            const tech = st.wwan.tech ? `, ${st.wwan.tech}` : '';
+            const tier = st.wwan.tier && st.wwan.tier !== '5g-auto' ? `, ${st.wwan.tier}` : '';
+            this._wwanItem.label.text = `WWAN (${st.wwan.connection}${tech}${tier}${roam}): ${formatProbeSummary(st.wwan.probe)} [${m}]`;
         } else {
-            this._wwanItem.label.text = '5G: disconnected';
+            this._wwanItem.label.text = 'WWAN: disconnected';
         }
 
         for (const [mode, item] of Object.entries(this._modeItems)) {
